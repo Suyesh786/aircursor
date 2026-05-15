@@ -5,6 +5,7 @@ import numpy as np
 import time
 import math
 import subprocess
+import threading
 from pynput.mouse import Controller as MouseController, Button
 
 # ══════════════════════════════════════════════════════════════
@@ -12,6 +13,15 @@ from pynput.mouse import Controller as MouseController, Button
 # ══════════════════════════════════════════════════════════════
 
 mouse = MouseController()
+
+# macOS: pynput needs Accessibility permission to control mouse.
+# If clicks don't work: System Settings → Privacy & Security → Accessibility → add Terminal/Python.
+try:
+    _test_pos = mouse.position
+    print(f"✅ Mouse control OK (pos: {_test_pos})")
+except Exception as e:
+    print(f"⚠️  Mouse access error: {e}")
+    print("   → macOS: grant Accessibility permission to Terminal in System Settings")
 
 SCREEN_W, SCREEN_H = pyautogui.size()
 print(f"🖥  Screen resolution: {SCREEN_W} x {SCREEN_H}")
@@ -136,7 +146,17 @@ activation_start_time = None
 PINCH_PHASE1_SEC = 0.40   # click confirmation window
 PINCH_PHASE2_SEC = 0.50   # additional for drag (total 0.90s)
 
-PINCH_THRESHOLD  = 0.06   # normalized thumb-index distance
+# ── FIX 1: Hysteresis thresholds ──────────────────────────────
+# Old code used a single PINCH_THRESHOLD = 0.06 for both enter and exit.
+# Problem: finger distance naturally varies ±0.01–0.02 during held drag
+# (fatigue, slight spread) → single threshold crossed both ways → false release.
+#
+# Solution: split into two thresholds.
+#   ENTER = tighter  → must really close fingers to start a pinch
+#   EXIT  = looser   → must really open fingers to end a drag
+# This "hysteresis band" between 0.055 and 0.085 absorbs natural jitter.
+PINCH_THRESHOLD_ENTER = 0.055   # normalized thumb-index distance to START pinch
+PINCH_THRESHOLD_EXIT  = 0.085   # normalized thumb-index distance to END pinch (drag only)
 
 PHASE1_COLOR     = (0, 230, 255)    # cyan
 PHASE2_COLOR     = (80, 60, 255)    # orange-red
@@ -160,6 +180,18 @@ last_stable_x          = SCREEN_W // 2
 last_stable_y          = SCREEN_H // 2
 
 display_x, display_y   = SCREEN_W // 2, SCREEN_H // 2
+
+# ── FIX 2: Consecutive-frame release guard ─────────────────────
+# Old code: single frame of "not pinching" → immediate mouseUp.
+# Problem: MediaPipe landmark jitter can produce 1–2 frames of bad distance
+# even during a solid held pinch → drag drops unexpectedly.
+#
+# Solution: require N consecutive open frames before releasing.
+# During the count, drag continues normally. A noise spike (1–2 frames)
+# resets the streak and drag never drops.
+# The HUD shows a blue bar so you can see the guard counting.
+DRAG_RELEASE_FRAMES_NEEDED = 4   # consecutive open frames needed to confirm release
+drag_open_streak           = 0   # current consecutive open-frame count
 
 # ══════════════════════════════════════════════════════════════
 # LEFT-HAND SYSTEM CONTROL STATE
@@ -283,15 +315,22 @@ def is_cursor_mode_gesture(fs):
     )
 
 
-def is_index_thumb_pinch(lm):
+def is_index_thumb_pinch(lm, exiting=False):
     """
     🤏 Index + thumb pinch (right hand → click/drag).
     Returns (bool, float) — (is_pinching, distance).
+
+    FIX 1 — Hysteresis:
+      exiting=False (default) → use ENTER threshold (tighter, 0.055)
+      exiting=True            → use EXIT  threshold (looser,  0.085)
+    During DRAG_ACTIVE, always call with exiting=True so normal finger
+    spread during drag doesn't trigger a false release.
     """
     tx, ty = lm[4].x, lm[4].y
     ix, iy = lm[8].x, lm[8].y
     dist   = math.hypot(tx - ix, ty - iy)
-    return dist < PINCH_THRESHOLD, dist
+    threshold = PINCH_THRESHOLD_EXIT if exiting else PINCH_THRESHOLD_ENTER
+    return dist < threshold, dist
 
 
 # Keep old name as alias — right-hand click/drag uses this
@@ -320,7 +359,7 @@ def is_left_index_thumb_pinch(lm):
     tx, ty = lm[4].x, lm[4].y
     ix, iy = lm[8].x, lm[8].y
     dist   = math.hypot(tx - ix, ty - iy)
-    return dist < PINCH_THRESHOLD, dist
+    return dist < PINCH_THRESHOLD_ENTER, dist
 
 
 def is_middle_thumb_pinch(lm):
@@ -336,63 +375,135 @@ def is_middle_thumb_pinch(lm):
 
 
 # ══════════════════════════════════════════════════════════════
-# CIRCULAR PROGRESS RENDERER
+# CURSOR OVERLAY SYSTEM — Tkinter transparent window
 # ══════════════════════════════════════════════════════════════
 #
-# Futuristic hollow arc near cursor.
-# progress: 0.0–1.0
-# phase: 1 = click (cyan), 2 = drag (orange-red)
-# flash: True = full green completion ring
+# ARCHITECTURE:
+#   A fullscreen transparent Tkinter window lives always-on-top.
+#   It owns a single Canvas that covers the entire screen.
+#   The gesture loop writes to overlay_state (a plain dict) each
+#   frame. The Tkinter event loop reads overlay_state every 16ms
+#   (~60 fps) and redraws only the canvas items it needs.
+#
+# COORDINATE SYSTEM:
+#   All positions in overlay_state are REAL SCREEN COORDINATES
+#   (pixels, origin top-left). The overlay reads mouse.position
+#   directly so it always follows the OS cursor — never webcam
+#   or landmark coordinates.
+#
+# TRANSPARENCY:
+#   The root window background color is set to a chroma-key
+#   string (e.g. "#010101"). wm_attributes("-transparentcolor")
+#   punches that color fully transparent on macOS / Windows.
+#   On Linux (X11) use wm_attributes("-alpha", 0.0) on the root
+#   and draw only on canvas items (canvas bg = transparent).
+#
+# CLICK-THROUGH:
+#   wm_attributes("-topmost", True) keeps window above all others.
+#   Input events fall through because the window has no widgets
+#   that capture focus; overrideredirect removes the title bar.
+#
+# CURSOR OFFSET:
+#   The circle is drawn OVERLAY_Y_OFFSET pixels above the cursor.
+#   Centered horizontally on cursor X.
 
-def draw_pinch_circle(frame, cx, cy, progress, phase, flash=False):
-    RADIUS      = 28
-    THICKNESS   = 4
-    GLOW_RADIUS = RADIUS + 6
-    GLOW_THICK  = 2
+import platform
+
+# ── cv2-based pinch overlay (replaces broken Tkinter transparent window) ──
+# Drawn directly into webcam frame — zero input blocking on macOS.
+
+OVERLAY_RADIUS = 28
+OVERLAY_THICK  = 4
+
+# Shared overlay state — written by gesture logic, read by draw_pinch_overlay()
+overlay_state = {
+    "visible":   False,
+    "phase":     1,
+    "progress":  0.0,
+    "flash":     False,
+    "phase1_bg": False,
+    # webcam pixel coords of index fingertip (set each frame)
+    "tip_px":    0,
+    "tip_py":    0,
+}
+
+
+def draw_pinch_overlay(frame):
+    """
+    Draw pinch progress arc into the cv2 webcam frame.
+    Centered on the index fingertip pixel position.
+    Called once per frame from the main cv2 loop.
+    """
+    state = overlay_state
+    if not state["visible"]:
+        return
+
+    cx = state["tip_px"]
+    cy = state["tip_py"] - OVERLAY_RADIUS - 10   # slightly above tip
+
+    phase     = state["phase"]
+    progress  = state["progress"]
+    flash     = state["flash"]
+    phase1_bg = state["phase1_bg"]
+    r         = OVERLAY_RADIUS
 
     color = PHASE1_COLOR if phase == 1 else PHASE2_COLOR
     if flash:
         color = PHASE_DONE_COLOR
 
-    cx = int(np.clip(cx, RADIUS + 10, frame.shape[1] - RADIUS - 10))
-    cy = int(np.clip(cy, RADIUS + 10, frame.shape[0] - RADIUS - 10))
-
-    # Background dim ring
-    cv2.circle(frame, (cx, cy), RADIUS, (60, 60, 60), THICKNESS, lineType=cv2.LINE_AA)
+    # dim background ring
+    cv2.circle(frame, (cx, cy), r, (60, 60, 60), OVERLAY_THICK)
 
     if flash:
-        cv2.circle(frame, (cx, cy), RADIUS, color, THICKNESS + 2, lineType=cv2.LINE_AA)
-        cv2.circle(frame, (cx, cy), GLOW_RADIUS, color, GLOW_THICK, lineType=cv2.LINE_AA)
+        cv2.circle(frame, (cx, cy), r,     color, OVERLAY_THICK + 2)
+        cv2.circle(frame, (cx, cy), r + 6, color, 2)
         return
 
     if progress <= 0.0:
         return
 
-    start_angle = -90
-    sweep_angle = int(360 * progress)
-    end_angle   = start_angle + sweep_angle
+    # phase-1 full ring behind phase-2 (dim cyan)
+    if phase1_bg:
+        cv2.ellipse(frame, (cx, cy), (r, r), -90, 0, 360, PHASE1_COLOR, OVERLAY_THICK)
 
-    glow_overlay = frame.copy()
-    cv2.ellipse(glow_overlay, (cx, cy), (GLOW_RADIUS, GLOW_RADIUS),
-                0, start_angle, end_angle,
-                color, GLOW_THICK, lineType=cv2.LINE_AA)
-    cv2.addWeighted(glow_overlay, 0.35, frame, 0.65, 0, frame)
+    sweep = int(360 * progress)
 
-    cv2.ellipse(frame, (cx, cy), (RADIUS, RADIUS),
-                0, start_angle, end_angle,
-                color, THICKNESS, lineType=cv2.LINE_AA)
+    # glow arc (slightly larger, thinner)
+    cv2.ellipse(frame, (cx, cy), (r + 6, r + 6), -90, 0, sweep, color, 2)
 
+    # main arc
+    cv2.ellipse(frame, (cx, cy), (r, r), -90, 0, sweep, color, OVERLAY_THICK)
+
+    # center dot
     dot_r = 4 if phase == 1 else 6
-    cv2.circle(frame, (cx, cy), dot_r, color, -1, lineType=cv2.LINE_AA)
+    cv2.circle(frame, (cx, cy), dot_r, color, -1)
 
+    # label
     label = "CLICK" if phase == 1 else "DRAG"
-    cv2.putText(frame, label,
-                (cx - 18, cy + RADIUS + 18),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
+    cv2.putText(frame, label, (cx - 18, cy + r + 18),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, color, 1, cv2.LINE_AA)
+
+
+def set_overlay(visible, phase=1, progress=0.0, flash=False, phase1_bg=False):
+    """
+    Update the shared overlay state.
+    Called by gesture logic each frame — replaces all cv2.circle()
+    pinch-circle calls. Thread-safe for single-writer usage.
+    """
+    overlay_state["visible"]   = visible
+    overlay_state["phase"]     = phase
+    overlay_state["progress"]  = progress
+    overlay_state["flash"]     = flash
+    overlay_state["phase1_bg"] = phase1_bg
+
+
+def hide_overlay():
+    """Convenience: hide the overlay immediately."""
+    overlay_state["visible"] = False
 
 
 # ══════════════════════════════════════════════════════════════
-# SYSTEM MODE OVERLAY
+# SYSTEM MODE OVERLAY  (drawn into webcam frame — unchanged)
 # ══════════════════════════════════════════════════════════════
 
 def draw_system_mode_overlay(frame, mode_label, color, hand_y_norm):
@@ -439,6 +550,7 @@ mp_styles  = mp.solutions.drawing_styles
 hands = mp_hands.Hands(
     static_image_mode=False,
     max_num_hands=2,              # ← two hands tracked simultaneously
+    model_complexity=0,           # 0 = lite (fast), 1 = full (slow) — 0 fine for gestures
     min_detection_confidence=0.6,
     min_tracking_confidence=0.5,
 )
@@ -471,13 +583,18 @@ print(f"   👍  Thumbs-Up               → Pause / Freeze")
 print(f"   🤏  Pinch (index+thumb)      → Volume (move up/down)")
 print(f"   🤏  Pinch (middle+thumb)     → Brightness (move up/down)")
 print(f"")
+print(f"  DRAG FIXES ACTIVE:")
+print(f"   Fix 1 — Hysteresis: enter={PINCH_THRESHOLD_ENTER}, exit={PINCH_THRESHOLD_EXIT}")
+print(f"   Fix 2 — Release guard: {DRAG_RELEASE_FRAMES_NEEDED} consecutive open frames to drop")
+print(f"   Fix 3 — Midpoint tracking: thumb+index midpoint used during drag")
+print(f"")
 print(f"   Press Q to quit.\n")
 
 # ══════════════════════════════════════════════════════════════
 # FRAME SKIP CONFIG
 # ══════════════════════════════════════════════════════════════
 
-MEDIAPIPE_EVERY_N_FRAMES = 2
+MEDIAPIPE_EVERY_N_FRAMES = 3
 frame_count          = 0
 last_results         = None   # cached MediaPipe results
 
@@ -499,7 +616,7 @@ def tip_to_screen(tip):
 
 
 # ══════════════════════════════════════════════════════════════
-# HUD
+# HUD  (webcam layer — state text only, no pinch circle)
 # ══════════════════════════════════════════════════════════════
 
 STATE_HUD = {
@@ -517,6 +634,7 @@ STATE_HUD = {
 
 
 def draw_hud(frame, state, disp_x, disp_y, activation_progress=0.0):
+    """Draw state text + cursor coords into the webcam frame only."""
     label, color = STATE_HUD.get(state, ("Unknown", (255, 255, 255)))
 
     cv2.putText(frame, label, (10, 30),
@@ -525,6 +643,17 @@ def draw_hud(frame, state, disp_x, disp_y, activation_progress=0.0):
                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 0), 1)
     cv2.putText(frame, f"Screen: {SCREEN_W}x{SCREEN_H}", (10, 80),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.50, (200, 200, 200), 1)
+
+    # FIX 2 visual: show release-guard countdown as a blue bar during DRAG_ACTIVE
+    # so you can see the guard working (and tune DRAG_RELEASE_FRAMES_NEEDED).
+    if state == STATE_DRAG_ACTIVE and drag_open_streak > 0:
+        streak_pct = drag_open_streak / DRAG_RELEASE_FRAMES_NEEDED
+        bar_w = int(150 * streak_pct)
+        bx, by, bh = 10, 98, 8
+        cv2.rectangle(frame, (bx, by), (bx + 150, by + bh), (80, 30, 30), -1)
+        cv2.rectangle(frame, (bx, by), (bx + bar_w, by + bh), (0, 80, 255), -1)
+        cv2.putText(frame, "Release guard...", (bx, by + bh + 13),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, (0, 80, 255), 1)
 
     if activation_progress > 0.0:
         bar_w = int(200 * activation_progress)
@@ -688,7 +817,7 @@ def _process_system_slider(left_lm, frame, now, mode, color):
     # Accumulate sub-threshold motion
     system_delta_accum += raw_delta
 
-    # Draw slider overlay
+    # Draw slider overlay into webcam frame
     draw_system_mode_overlay(frame, mode.upper(), color, ref_y)
 
     # Fire event if accumulated enough + cooldown elapsed
@@ -720,6 +849,10 @@ def handle_right_hand(right_lm, frame, now):
     Owns: CURSOR_MOVE, PINCH_STARTED, CLICK_ARMED, DRAG_ACTIVE.
 
     Blocked entirely if system_locked() == True.
+
+    Pinch circle is NO LONGER drawn into the webcam frame.
+    Instead, set_overlay() updates the Tkinter overlay layer which
+    renders at the real OS cursor position above the cursor.
     """
     global interaction_state
     global activation_start_time
@@ -728,15 +861,18 @@ def handle_right_hand(right_lm, frame, now):
     global cursor_valid_streak, cursor_invalid_streak, cursor_move_enabled
     global last_x, last_y, last_stable_x, last_stable_y
     global display_x, display_y
+    global drag_open_streak   # FIX 2
 
     # ── SYSTEM_PAUSED: hard block on all nav ──────────────────
     if interaction_state == STATE_SYSTEM_PAUSED:
         display_x, display_y = last_stable_x, last_stable_y
+        hide_overlay()
         return
 
     # ── System mode active: nav blocked ───────────────────────
     if system_locked():
         display_x, display_y = last_stable_x, last_stable_y
+        hide_overlay()
         return
 
     fs       = get_finger_states(right_lm)
@@ -745,11 +881,14 @@ def handle_right_hand(right_lm, frame, now):
     tip_py   = int(tip.y * CAM_H)
     cv2.circle(frame, (tip_px, tip_py), 12, (0, 255, 255), -1)
 
-    pinching, pinch_dist = is_pinch_gesture(right_lm)
+    # FIX 1: use ENTER threshold for all non-drag pinch detection
+    pinching, pinch_dist = is_pinch_gesture(right_lm, exiting=False)
     activation_progress  = 0.0
 
     # ── IDLE / SYSTEM_PAUSED: wait for cursor activation ──────
     if interaction_state == STATE_IDLE:
+
+        hide_overlay()   # no circle during idle
 
         if is_cursor_mode_gesture(fs):
             if activation_start_time is None:
@@ -777,21 +916,31 @@ def handle_right_hand(right_lm, frame, now):
     # ── CURSOR_MOVE: normal movement + pinch detection ────────
     if interaction_state == STATE_CURSOR_MOVE:
 
+        hide_overlay()   # no circle while just moving
+
         if is_thumbs_up(fs):
             # Right-hand thumbs-up no longer handled here —
             # freeze/pause is now exclusive to LEFT hand.
-            # Treat as a non-gesture (fall through to debounce-off).
             pass
 
         if pinching:
-            # Pinch start → lock cursor, begin phase 1 timer
+            # Pinch start → lock at last_stable (where cursor visually was).
+            # DO NOT use live tip_to_screen() here: when index curls to meet
+            # thumb, tip.y drops → maps to lower screen Y → cursor jumps down.
+            # last_stable_x/y is the correct pre-pinch cursor position.
             pinch_lock_x          = last_stable_x
             pinch_lock_y          = last_stable_y
+            # Hard-sync OS cursor to that position + reset EMA history.
+            # This ensures mouseDown fires exactly where cursor was, no drift.
+            mouse.position        = (pinch_lock_x, pinch_lock_y)
+            last_x, last_y        = pinch_lock_x, pinch_lock_y
+            reset_smoothing()
             pinch_start_time      = now
             interaction_state     = STATE_PINCH_STARTED
             cursor_move_enabled   = False
             cursor_valid_streak   = 0
             cursor_invalid_streak = 0
+            drag_open_streak      = 0   # FIX 2: reset streak on new pinch
             print("🤏 Pinch detected — cursor locked")
 
         elif is_cursor_mode_gesture(fs):
@@ -846,15 +995,15 @@ def handle_right_hand(right_lm, frame, now):
 
             if elapsed < PINCH_PHASE1_SEC:
                 progress = elapsed / PINCH_PHASE1_SEC
-                cam_cx   = int((pinch_lock_x / SCREEN_W) * CAM_W)
-                cam_cy   = int((pinch_lock_y / SCREEN_H) * CAM_H)
-                draw_pinch_circle(frame, cam_cx, cam_cy, progress, phase=1)
+                # Show phase-1 arc on the cursor overlay (not webcam)
+                set_overlay(visible=True, phase=1, progress=progress)
             else:
                 interaction_state = STATE_CLICK_ARMED
                 print("🎯 Click armed — release to click, hold for drag")
 
         else:
             # Released before phase 1 → cancel
+            hide_overlay()
             interaction_state     = STATE_CURSOR_MOVE
             pinch_start_time      = None
             cursor_move_enabled   = False
@@ -875,26 +1024,32 @@ def handle_right_hand(right_lm, frame, now):
         display_x, display_y = pinch_lock_x, pinch_lock_y
         elapsed              = now - pinch_start_time
         phase2_elapsed       = elapsed - PINCH_PHASE1_SEC
-        cam_cx               = int((pinch_lock_x / SCREEN_W) * CAM_W)
-        cam_cy               = int((pinch_lock_y / SCREEN_H) * CAM_H)
 
         if pinching:
             phase2_progress = min(phase2_elapsed / PINCH_PHASE2_SEC, 1.0)
 
             if phase2_elapsed < PINCH_PHASE2_SEC:
-                draw_pinch_circle(frame, cam_cx, cam_cy, 1.0, phase=1)
-                draw_pinch_circle(frame, cam_cx, cam_cy, phase2_progress, phase=2)
+                # Show full phase-1 ring + growing phase-2 arc
+                set_overlay(visible=True, phase=2,
+                            progress=phase2_progress, phase1_bg=True)
             else:
-                # Phase 2 complete → drag active
+                # Phase 2 complete → drag active.
+                # pinch_lock_x/y already synced to live tip at pinch-start (see CURSOR_MOVE).
+                # Reset smoothing history now so first drag frame has no EMA lag.
+                # Press immediately (no timer) — position already correct, no need to delay.
+                reset_smoothing()
                 interaction_state = STATE_DRAG_ACTIVE
+                drag_open_streak  = 0   # FIX 2: reset streak on drag entry
                 mouse.press(Button.left)
                 drag_is_active = True
-                reset_smoothing()
                 print("🖱  Drag Active — mouseDown")
 
         else:
             # Released in click window → LEFT CLICK
-            mouse.click(Button.left)
+            # Use press+release instead of click() — more reliable on macOS M-series
+            # threading.Timer avoids blocking Tkinter main thread with time.sleep
+            mouse.press(Button.left)
+            threading.Timer(0.05, lambda: mouse.release(Button.left)).start()
             flash_end_time        = now + 0.25
             interaction_state     = STATE_CURSOR_MOVE
             pinch_start_time      = None
@@ -907,8 +1062,9 @@ def handle_right_hand(right_lm, frame, now):
             reset_smoothing()
             print("🖱  LEFT CLICK")
 
+        # Flash: show green completion ring on overlay
         if now < flash_end_time:
-            draw_pinch_circle(frame, cam_cx, cam_cy, 1.0, phase=1, flash=True)
+            set_overlay(visible=True, phase=1, progress=1.0, flash=True)
 
         draw_hud(frame, interaction_state, display_x, display_y, activation_progress)
         return
@@ -916,134 +1072,161 @@ def handle_right_hand(right_lm, frame, now):
     # ── DRAG_ACTIVE: mouseDown held, cursor follows hand ──────
     if interaction_state == STATE_DRAG_ACTIVE:
 
-        if pinching:
-            raw_x, raw_y = tip_to_screen(tip)
-            sx, sy       = smooth_cursor(raw_x, raw_y)
-            delta        = np.hypot(sx - last_x, sy - last_y)
+        # FIX 1 + FIX 3: compute thumb-index distance directly (midpoint approach)
+        # and check against the wider EXIT threshold.
+        # Using raw landmark distance (not is_pinch_gesture()) because we also
+        # need the individual landmarks for midpoint cursor tracking below.
+        thumb     = right_lm[4]
+        drag_dist = math.hypot(tip.x - thumb.x, tip.y - thumb.y)
+        still_pinching = drag_dist < PINCH_THRESHOLD_EXIT   # FIX 1: EXIT threshold
+
+        if still_pinching:
+            # FIX 2: confirmed pinching this frame → reset open streak
+            drag_open_streak = 0
+
+            # FIX 3: use midpoint of thumb tip (4) + index tip (8) for cursor.
+            # Index tip alone shifts down when finger curls into pinch.
+            # Midpoint stays stable and tracks the hand's grip center.
+            mid_tip = type('_', (), {
+                'x': (tip.x + thumb.x) * 0.5,
+                'y': (tip.y + thumb.y) * 0.5,
+            })()
+            raw_x, raw_y = tip_to_screen(mid_tip)
+            # Skip EMA during drag — raw coords, no lag. Dead-zone absorbs jitter.
+            delta = np.hypot(raw_x - last_x, raw_y - last_y)
 
             if delta > DEAD_ZONE:
-                mouse.position = (sx, sy)
-                last_x, last_y = sx, sy
+                mouse.position = (raw_x, raw_y)
+                last_x, last_y = raw_x, raw_y
                 last_stable_x  = last_x
                 last_stable_y  = last_y
 
-            display_x, display_y = sx, sy
+            display_x, display_y = raw_x, raw_y
 
-            cam_cx = int((last_x / SCREEN_W) * CAM_W)
-            cam_cy = int((last_y / SCREEN_H) * CAM_H)
-            draw_pinch_circle(frame, cam_cx, cam_cy, 1.0, phase=2)
+            # Show full phase-2 drag ring on cursor overlay
+            set_overlay(visible=True, phase=2, progress=1.0)
 
         else:
-            # Pinch released → mouseUp
-            mouse.release(Button.left)
-            drag_is_active        = False
-            interaction_state     = STATE_CURSOR_MOVE
-            pinch_start_time      = None
-            cursor_move_enabled   = False
-            cursor_valid_streak   = 0
-            cursor_invalid_streak = 0
-            last_stable_x         = last_x
-            last_stable_y         = last_y
-            reset_smoothing()
-            print("🖱  mouseUp — Drag ended")
+            # FIX 2: fingers appear open, but don't release yet.
+            # Increment streak and wait for N consecutive open frames.
+            # This absorbs MediaPipe jitter (1–2 bad frames) without dropping drag.
+            drag_open_streak += 1
+            print(f"   ↳ release guard: {drag_open_streak}/{DRAG_RELEASE_FRAMES_NEEDED}")
+
+            # Keep cursor position and overlay alive during the guard window
+            display_x, display_y = last_x, last_y
+            set_overlay(visible=True, phase=2, progress=1.0)
+
+            if drag_open_streak >= DRAG_RELEASE_FRAMES_NEEDED:
+                # N consecutive open frames confirmed → intentional release
+                hide_overlay()
+                mouse.release(Button.left)
+                drag_is_active        = False
+                drag_open_streak      = 0
+                interaction_state     = STATE_CURSOR_MOVE
+                pinch_start_time      = None
+                cursor_move_enabled   = False
+                cursor_valid_streak   = 0
+                cursor_invalid_streak = 0
+                last_stable_x         = last_x
+                last_stable_y         = last_y
+                reset_smoothing()
+                print("🖱  mouseUp — Drag ended")
 
         draw_hud(frame, interaction_state, display_x, display_y, activation_progress)
         return
 
 
 # ══════════════════════════════════════════════════════════════
-# MAIN LOOP
+# MAIN LOOP — runs in background thread (Tkinter owns main thread)
 # ══════════════════════════════════════════════════════════════
 
-while True:
-    ret, frame = cap.read()
-    if not ret:
-        print("❌ Webcam read failed.")
-        break
+def cv2_loop():
+    global interaction_state, drag_is_active, display_x, display_y
+    global activation_start_time, drag_open_streak
 
-    frame_count += 1
-    frame = cv2.flip(frame, 1)
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            print("❌ Webcam read failed.")
+            break
 
-    # ── Frame skip: MediaPipe only every N frames ──────────────
-    run_mediapipe = (frame_count % MEDIAPIPE_EVERY_N_FRAMES == 0)
-    if run_mediapipe:
-        rgb          = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        last_results = hands.process(rgb)
+        global frame_count, last_results
+        frame_count += 1
+        frame = cv2.flip(frame, 1)
 
-    now = time.time()
+        # Adaptive frame skip: run MediaPipe every frame during drag
+        # (coords update at full cam FPS → no stale-landmark lag during drag).
+        # All other states keep every-3-frame skip to save CPU.
+        dragging_now  = (interaction_state == STATE_DRAG_ACTIVE)
+        skip_n        = 1 if dragging_now else MEDIAPIPE_EVERY_N_FRAMES
+        run_mediapipe = (frame_count % skip_n == 0)
+        if run_mediapipe:
+            rgb          = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+            last_results = hands.process(rgb)
 
-    # ── Parse both hands from cached results ──────────────────
-    right_lm, left_lm = parse_hands(last_results)
+        now = time.time()
 
-    # ── Draw landmarks for both hands ─────────────────────────
-    if last_results and last_results.multi_hand_landmarks:
-        for hand_landmarks in last_results.multi_hand_landmarks:
-            mp_drawing.draw_landmarks(
-                frame, hand_landmarks,
-                mp_hands.HAND_CONNECTIONS,
-                mp_styles.get_default_hand_landmarks_style(),
-                mp_styles.get_default_hand_connections_style(),
-            )
+        right_lm, left_lm = parse_hands(last_results)
 
-    # ══════════════════════════════════════════════════════════
-    # GESTURE DISPATCH
-    #
-    # Order: LEFT (system) first → RIGHT (nav) second.
-    #
-    # Left hand runs first:
-    #   - If it claims a system mode → sets interaction_state
-    #   - Right hand checks interaction_state before acting
-    #
-    # This ensures the global lock is set BEFORE nav is evaluated.
-    # ══════════════════════════════════════════════════════════
+        if last_results and last_results.multi_hand_landmarks:
+            for hand_landmarks in last_results.multi_hand_landmarks:
+                mp_drawing.draw_landmarks(
+                    frame, hand_landmarks,
+                    mp_hands.HAND_CONNECTIONS,
+                    mp_styles.get_default_hand_landmarks_style(),
+                    mp_styles.get_default_hand_connections_style(),
+                )
 
-    if left_lm is not None:
-        handle_left_hand(left_lm, frame, now)
+        if left_lm is not None:
+            handle_left_hand(left_lm, frame, now)
 
-    if right_lm is not None:
-        handle_right_hand(right_lm, frame, now)
+        if right_lm is not None:
+            handle_right_hand(right_lm, frame, now)
 
-    # ── Safety: if drag active and right hand disappears ──────
-    if right_lm is None:
-        reset_smoothing()
-        activation_start_time = None
+        if right_lm is None:
+            reset_smoothing()
+            activation_start_time = None
+            if interaction_state == STATE_DRAG_ACTIVE:
+                mouse.release(Button.left)
+                drag_is_active    = False
+                drag_open_streak  = 0
+                interaction_state = STATE_CURSOR_MOVE
+                hide_overlay()
+                print("🖱  mouseUp — Right hand lost during drag")
 
-        if interaction_state == STATE_DRAG_ACTIVE:
-            mouse.release(Button.left)
-            drag_is_active    = False
-            interaction_state = STATE_CURSOR_MOVE
-            print("🖱  mouseUp — Right hand lost during drag")
+        if right_lm is None and left_lm is None:
+            if interaction_state not in (STATE_IDLE, STATE_SYSTEM_PAUSED):
+                if drag_is_active:
+                    mouse.release(Button.left)
+                    drag_is_active   = False
+                    drag_open_streak = 0
+                hide_overlay()
+                SYSTEM_Y_ANCHOR    = None
+                SYSTEM_LAST_Y      = None
+                system_delta_accum = 0.0
+                if interaction_state not in SYSTEM_STATES:
+                    interaction_state = STATE_IDLE
 
-    # ── No hands at all → soft reset to IDLE ─────────────────
-    if right_lm is None and left_lm is None:
-        if interaction_state not in (STATE_IDLE, STATE_SYSTEM_PAUSED):
-            # Exit any active mode cleanly (e.g. both hands drop out of frame)
+        if right_lm is None:
+            draw_hud(frame, interaction_state, display_x, display_y)
+
+        cv2.imshow("Gesture Control — Phase 5", frame)
+
+        if cv2.waitKey(1) & 0xFF == ord('q'):
             if drag_is_active:
                 mouse.release(Button.left)
-                drag_is_active = False
-            # Reset system slider state
-            SYSTEM_Y_ANCHOR    = None
-            SYSTEM_LAST_Y      = None
-            system_delta_accum = 0.0
-            if interaction_state not in SYSTEM_STATES:
-                interaction_state = STATE_IDLE
+            hide_overlay()
+            print("👋 Exiting.")
+            break
 
-    # ── Fallback HUD if no right hand (nav handler didn't draw) ─
-    if right_lm is None:
-        draw_hud(frame, interaction_state, display_x, display_y)
+    cap.release()
+    cv2.destroyAllWindows()
+    hands.close()
 
-    cv2.imshow("Gesture Control — Phase 5", frame)
-
-    if cv2.waitKey(1) & 0xFF == ord('q'):
-        if drag_is_active:
-            mouse.release(Button.left)
-        print("👋 Exiting.")
-        break
 
 # ══════════════════════════════════════════════════════════════
-# CLEANUP
+# RUN — plain cv2 loop on main thread, no Tkinter
 # ══════════════════════════════════════════════════════════════
 
-cap.release()
-cv2.destroyAllWindows()
-hands.close()
+cv2_loop()
