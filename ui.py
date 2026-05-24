@@ -180,6 +180,10 @@ _PAD_Y      = 6
 _PANEL_W    = 148
 _BG_ALPHA   = 0.55      # panel transparency
 
+# HUD throttle — redraw every 3 frames
+_hud_frame_ctr: int = 0
+_hud_cache = None   # (px, py, panel_h, panel_img)
+
 
 def _tracker_label(filt) -> tuple[str, tuple]:
     """Map HandTemporalFilter internal state → display label + color."""
@@ -213,55 +217,66 @@ def tick_fps() -> float:
 def draw_debug_hud(frame, debug_data: dict):
     """
     Render compact debug HUD in top-right corner.
+    Panel is cached and redrawn every 3 frames to reduce overhead.
 
-    debug_data keys (all optional, fall back to sensible defaults):
+    debug_data keys (all optional):
         fps          float  — smoothed FPS (from tick_fps())
         state        str    — interaction state string
         session      bool   — cursor_session_owned
         cursor_cont  bool   — cursor_move_enabled
     """
-    fps         = debug_data.get("fps",         _fps_ema)
-    state       = debug_data.get("state",       "?")
-    session     = debug_data.get("session",     False)
-    cursor_cont = debug_data.get("cursor_cont", False)
+    global _hud_frame_ctr, _hud_cache
 
-    r_label, r_color = _tracker_label(right_filter)
-    l_label, l_color = _tracker_label(left_filter)
+    _hud_frame_ctr += 1
+    if _hud_frame_ctr % 3 == 0 or _hud_cache is None:
+        fps         = debug_data.get("fps",         _fps_ema)
+        state       = debug_data.get("state",       "?")
+        session     = debug_data.get("session",     False)
+        cursor_cont = debug_data.get("cursor_cont", False)
 
-    rows = [
-        (f"FPS: {fps:.0f}",           _fps_color(fps)),
-        (f"R_TRACK: {r_label}",       r_color),
-        (f"L_TRACK: {l_label}",       l_color),
-        (f"CURSOR: {'LOCKED' if session else 'FREE'}",
-         (80, 220, 80) if session else (140, 140, 140)),
-        (f"STATE: {state}",           (200, 200, 200)),
-        (f"CONT: {'ON' if cursor_cont else 'OFF'}",
-         (80, 220, 80) if cursor_cont else (140, 140, 140)),
-    ]
+        r_label, r_color = _tracker_label(right_filter)
+        l_label, l_color = _tracker_label(left_filter)
 
-    n_rows   = len(rows)
-    panel_h  = _PAD_Y * 2 + n_rows * _LINE_H
-    fw       = frame.shape[1]
-    px       = fw - _PANEL_W - 8
-    py       = 8
+        rows = [
+            (f"FPS: {fps:.0f}",           _fps_color(fps)),
+            (f"R_TRACK: {r_label}",       r_color),
+            (f"L_TRACK: {l_label}",       l_color),
+            (f"CURSOR: {'LOCKED' if session else 'FREE'}",
+             (80, 220, 80) if session else (140, 140, 140)),
+            (f"STATE: {state}",           (200, 200, 200)),
+            (f"CONT: {'ON' if cursor_cont else 'OFF'}",
+             (80, 220, 80) if cursor_cont else (140, 140, 140)),
+        ]
 
-    # Semi-transparent dark background via overlay blend
-    overlay = frame.copy()
-    cv2.rectangle(overlay, (px, py), (px + _PANEL_W, py + panel_h),
-                  (18, 18, 18), -1)
-    cv2.addWeighted(overlay, _BG_ALPHA, frame, 1.0 - _BG_ALPHA, 0, frame)
+        n_rows  = len(rows)
+        panel_h = _PAD_Y * 2 + n_rows * _LINE_H
+        fw      = frame.shape[1]
+        px      = fw - _PANEL_W - 8
+        py      = 8
 
-    # Thin border
-    cv2.rectangle(frame, (px, py), (px + _PANEL_W, py + panel_h),
-                  (70, 70, 70), 1)
+        # Build panel on a small scratch surface — avoids full-frame copy
+        panel = np.zeros((panel_h, _PANEL_W, 3), dtype=np.uint8)
+        panel[:] = (18, 18, 18)
 
-    # Row text
-    tx = px + _PAD_X
-    ty = py + _PAD_Y + _LINE_H - 3
-    for text, color in rows:
-        cv2.putText(frame, text, (tx, ty),
-                    _FONT, _FONT_SCALE, color, _FONT_THICK, cv2.LINE_AA)
-        ty += _LINE_H
+        tx = _PAD_X
+        ty = _PAD_Y + _LINE_H - 3
+        for text, color in rows:
+            cv2.putText(panel, text, (tx, ty),
+                        _FONT, _FONT_SCALE, color, _FONT_THICK, cv2.LINE_AA)
+            ty += _LINE_H
+
+        _hud_cache = (px, py, panel_h, panel)
+
+    if _hud_cache is None:
+        return
+
+    px, py, panel_h, panel = _hud_cache
+    fw = frame.shape[1]
+
+    # Blend cached panel onto frame
+    roi = frame[py:py + panel_h, px:px + _PANEL_W]
+    cv2.addWeighted(panel, _BG_ALPHA, roi, 1.0 - _BG_ALPHA, 0, roi)
+    cv2.rectangle(frame, (px, py), (px + _PANEL_W, py + panel_h), (70, 70, 70), 1)
 
 
 def _fps_color(fps: float) -> tuple:

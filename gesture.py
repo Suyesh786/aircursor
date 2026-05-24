@@ -14,7 +14,8 @@ from pynput.mouse import Controller as MouseController, Button
 
 from config import (
     CAM_INDEX, CAM_WIDTH, CAM_HEIGHT,
-    EMA_ALPHA, DEAD_ZONE,
+    ONE_EURO_FREQ, ONE_EURO_MINCUTOFF, ONE_EURO_BETA, ONE_EURO_DCUTOFF,
+    DEAD_ZONE,
     FRAME_MARGIN_X, FRAME_MARGIN_Y,
     PINCH_PHASE1_SEC, PINCH_PHASE2_SEC,
     PINCH_THRESHOLD_ENTER, PINCH_THRESHOLD_EXIT,
@@ -81,75 +82,119 @@ SCREEN_W, SCREEN_H = pyautogui.size()
 print(f"🖥  Screen resolution: {SCREEN_W} x {SCREEN_H}")
 
 # ══════════════════════════════════════════════════════════════
-# SMOOTHING — Exponential Moving Average (EMA)
+# SMOOTHING — One-Euro Filter
 # ══════════════════════════════════════════════════════════════
 
-ema_x = None
-ema_y = None
 smoothing_reset_pending = 0
 
-# Adaptive smoothing constants — tuned for 960x540 input.
-# Wider speed range prevents floaty feel at moderate speeds.
-# Fast alpha raised slightly for more direct following.
-_EMA_ALPHA_SLOW = 0.28   # heavy smoothing at low speed (precision)
-_EMA_ALPHA_FAST = 0.85   # light smoothing at high speed (responsiveness)
-_SPEED_LOW_PX   = 6.0    # below → use slow alpha  (tightened for higher-res input)
-_SPEED_HIGH_PX  = 50.0   # above → use fast alpha  (lowered threshold → faster ramp-up)
 
-# Smoothing blend uses a mild ease-in curve so transitions feel
-# direct rather than sticky across the mid-speed range.
-def _adaptive_alpha(raw_x, raw_y):
-    """Return EMA alpha scaled to cursor movement speed.
+class _OneEuroFilter:
+    """One-Euro Filter for a single axis.
 
-    Uses a squared ease-in (t²) curve so the smoothing ramps up
-    more aggressively in the mid-speed range — reduces floaty feel
-    without sacrificing precision at low speed.
+    Adapts cutoff frequency to signal speed:
+    - slow movement  → low cutoff  → heavy smoothing, no jitter
+    - fast movement  → high cutoff → low latency, direct tracking
     """
-    if ema_x is None:
-        return EMA_ALPHA
-    speed = math.hypot(raw_x - ema_x, raw_y - ema_y)
-    if speed <= _SPEED_LOW_PX:
-        return _EMA_ALPHA_SLOW
-    if speed >= _SPEED_HIGH_PX:
-        return _EMA_ALPHA_FAST
-    t = (speed - _SPEED_LOW_PX) / (_SPEED_HIGH_PX - _SPEED_LOW_PX)
-    t = t * t   # ease-in² — faster ramp-up, removes sticky mid-range
-    return _EMA_ALPHA_SLOW + t * (_EMA_ALPHA_FAST - _EMA_ALPHA_SLOW)
+
+    def __init__(self, freq, mincutoff, beta, dcutoff):
+        self._freq      = freq
+        self._mincutoff = mincutoff
+        self._beta      = beta
+        self._dcutoff   = dcutoff
+        self._x         = None   # filtered value
+        self._dx        = 0.0    # filtered derivative
+        self._last_time = None
+
+    def _alpha(self, cutoff, dt):
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / dt)
+
+    def filter(self, value, timestamp):
+        if self._last_time is None or self._x is None:
+            self._x         = value
+            self._dx        = 0.0
+            self._last_time = timestamp
+            return value
+
+        dt = timestamp - self._last_time
+        if dt <= 0.0:
+            dt = 1.0 / self._freq   # guard against zero/negative dt
+        self._last_time = timestamp
+
+        # Derivative (speed estimate), low-pass filtered
+        dx_raw       = (value - self._x) / dt
+        alpha_d      = self._alpha(self._dcutoff, dt)
+        self._dx     = alpha_d * dx_raw + (1.0 - alpha_d) * self._dx
+
+        # Adaptive cutoff: higher speed → higher cutoff → less smoothing
+        cutoff       = self._mincutoff + self._beta * abs(self._dx)
+        alpha        = self._alpha(cutoff, dt)
+        self._x      = alpha * value + (1.0 - alpha) * self._x
+        return self._x
+
+    def reset(self):
+        self._x         = None
+        self._dx        = 0.0
+        self._last_time = None
+
+
+class _OneEuroCursor:
+    """Two-axis One-Euro Filter for cursor smoothing."""
+
+    def __init__(self):
+        self._fx = _OneEuroFilter(ONE_EURO_FREQ, ONE_EURO_MINCUTOFF,
+                                  ONE_EURO_BETA, ONE_EURO_DCUTOFF)
+        self._fy = _OneEuroFilter(ONE_EURO_FREQ, ONE_EURO_MINCUTOFF,
+                                  ONE_EURO_BETA, ONE_EURO_DCUTOFF)
+        self.initialized = False
+
+    def filter(self, raw_x, raw_y, timestamp):
+        self.initialized = True
+        fx = self._fx.filter(float(raw_x), timestamp)
+        fy = self._fy.filter(float(raw_y), timestamp)
+        return int(fx), int(fy)
+
+    def reset(self):
+        self._fx.reset()
+        self._fy.reset()
+        self.initialized = False
+
+
+# Shared filter instances — one for normal cursor, one for drag
+_cursor_filter = _OneEuroCursor()
+_drag_filter   = _OneEuroCursor()
 
 
 def smooth_cursor(raw_x, raw_y):
-    global ema_x, ema_y
-    if ema_x is None:
-        ema_x, ema_y = float(raw_x), float(raw_y)
-    else:
-        alpha = _adaptive_alpha(raw_x, raw_y)
-        ema_x = alpha * raw_x + (1.0 - alpha) * ema_x
-        ema_y = alpha * raw_y + (1.0 - alpha) * ema_y
-    return int(ema_x), int(ema_y)
+    return _cursor_filter.filter(raw_x, raw_y, time.time())
+
+
+def smooth_drag(raw_x, raw_y):
+    return _drag_filter.filter(raw_x, raw_y, time.time())
 
 
 def reset_smoothing():
-    global ema_x, ema_y, smoothing_reset_pending
-    ema_x = None
-    ema_y = None
+    global smoothing_reset_pending
+    _cursor_filter.reset()
+    _drag_filter.reset()
     smoothing_reset_pending = 0
 
 
 def schedule_smoothing_reset():
-    """Defer EMA reset so brief tracking loss does not jerk the cursor."""
+    """Defer filter reset so brief tracking loss does not jerk the cursor."""
     global smoothing_reset_pending
     smoothing_reset_pending = SMOOTHING_RESET_DELAY_FRAMES
 
 
 def tick_smoothing_reset():
-    """Apply deferred smoothing reset when grace has fully expired."""
-    global smoothing_reset_pending, ema_x, ema_y
+    """Apply deferred filter reset when grace has fully expired."""
+    global smoothing_reset_pending
     if smoothing_reset_pending <= 0:
         return
     smoothing_reset_pending -= 1
     if smoothing_reset_pending == 0:
-        ema_x = None
-        ema_y = None
+        _cursor_filter.reset()
+        _drag_filter.reset()
 
 
 # ══════════════════════════════════════════════════════════════
@@ -224,7 +269,7 @@ if not cap.isOpened():
 CAM_W = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
 CAM_H = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 print(f"📷  Webcam: {CAM_W} x {CAM_H}")
-print(f"\n🖐  Gesture Control — Phase 6 (Validated Two-Hand Interaction)")
+print(f"\n🖐  Gesture Control — Phase 6 (Two-Hand Interaction)")
 print(f"")
 print(f"  RIGHT HAND — Navigation")
 print(f"   ☝️  Index only (hold 1s)     → Cursor Mode")
@@ -238,7 +283,7 @@ print(f"   🤏  Pinch (index+thumb)      → Volume (move up/down)")
 print(f"   🤏  Pinch (middle+thumb)     → Brightness (move up/down)")
 print(f"")
 print(f"  VALIDATION ACTIVE:")
-print(f"   7-layer anatomical filter — rejects legs/objects/shadows")
+print(f"   Dual-mode filter — acquisition + tracking")
 print(f"   Temporal gate: {HAND_CONFIRM_FRAMES_NEEDED} confirm / {HAND_LOSE_FRAMES_NEEDED} lose frames")
 print(f"   Handedness lock: {ROLE_LOCK_FRAMES} frames to flip role")
 print(f"")
@@ -412,7 +457,7 @@ def handle_left_hand(left_lm, frame, now):
         fs = get_finger_states(left_lm)
         if not is_thumbs_up(fs):
             interaction_state = STATE_IDLE
-            print("▶  System resumed")
+            _dbg("▶  System resumed")
         return True
 
     if interaction_state == STATE_VOLUME_MODE:
@@ -422,7 +467,7 @@ def handle_left_hand(left_lm, frame, now):
             SYSTEM_Y_ANCHOR    = None
             SYSTEM_LAST_Y      = None
             system_delta_accum = 0.0
-            print("🔊 Volume mode exit")
+            _dbg("🔊 Volume mode exit")
         else:
             _process_system_slider(left_lm, frame, now,
                                    mode="volume",
@@ -436,7 +481,7 @@ def handle_left_hand(left_lm, frame, now):
             SYSTEM_Y_ANCHOR    = None
             SYSTEM_LAST_Y      = None
             system_delta_accum = 0.0
-            print("☀️  Brightness mode exit")
+            _dbg("☀️  Brightness mode exit")
         else:
             _process_system_slider(left_lm, frame, now,
                                    mode="brightness",
@@ -450,7 +495,7 @@ def handle_left_hand(left_lm, frame, now):
 
     if is_thumbs_up(fs):
         interaction_state = STATE_SYSTEM_PAUSED
-        print("⏸  System Paused")
+        _dbg("⏸  System Paused")
         return True
 
     pinching_vol, _ = is_left_index_thumb_pinch(left_lm)
@@ -459,7 +504,7 @@ def handle_left_hand(left_lm, frame, now):
         SYSTEM_Y_ANCHOR    = left_lm[8].y
         SYSTEM_LAST_Y      = SYSTEM_Y_ANCHOR
         system_delta_accum = 0.0
-        print("🔊 Volume mode enter")
+        _dbg("🔊 Volume mode enter")
         return True
 
     pinching_bri, _ = is_middle_thumb_pinch(left_lm)
@@ -468,7 +513,7 @@ def handle_left_hand(left_lm, frame, now):
         SYSTEM_Y_ANCHOR    = left_lm[12].y
         SYSTEM_LAST_Y      = SYSTEM_Y_ANCHOR
         system_delta_accum = 0.0
-        print("☀️  Brightness mode enter")
+        _dbg("☀️  Brightness mode enter")
         return True
 
     return False
@@ -498,11 +543,11 @@ def _process_system_slider(left_lm, frame, now, mode, color):
             if mode == "volume":
                 set_volume_delta(steps)
                 arrow = "🔊 ▲" if steps > 0 else "🔊 ▼"
-                print(f"{arrow} Volume step: {steps:+d}")
+                _dbg(f"{arrow} Volume step: {steps:+d}")
             else:
                 set_brightness_delta(steps)
                 arrow = "☀️  ▲" if steps > 0 else "☀️  ▼"
-                print(f"{arrow} Brightness step: {steps:+d}")
+                _dbg(f"{arrow} Brightness step: {steps:+d}")
 
             last_system_event_time = now
             system_delta_accum     = 0.0
@@ -517,7 +562,7 @@ def _acquire_cursor_session():
     cursor_session_owned     = True
     cursor_grace_frame_count = 0
     cursor_loss_start_time   = None
-    print("🔐 Cursor session acquired")
+    _dbg("🔐 Cursor session acquired")
 
 
 def _release_cursor_session(reason=""):
@@ -530,7 +575,7 @@ def _release_cursor_session(reason=""):
     cursor_valid_streak      = 0
     cursor_invalid_streak    = 0
     if reason:
-        print(f"🔓 Cursor session released: {reason}")
+        _dbg(f"🔓 Cursor session released: {reason}")
 
 
 def _cursor_session_should_survive(fs, now):
@@ -616,7 +661,7 @@ def handle_right_hand(right_lm, frame, now):
                 reset_smoothing()
                 _acquire_cursor_session()
                 cursor_move_enabled = True
-                print("✅ Cursor Mode Active")
+                _dbg("✅ Cursor Mode Active")
         else:
             activation_start_time = None
 
@@ -640,7 +685,7 @@ def handle_right_hand(right_lm, frame, now):
             cursor_valid_streak   = 0
             cursor_invalid_streak = 0
             drag_open_streak      = 0
-            print("🤏 Pinch detected — cursor locked")
+            _dbg("🤏 Pinch detected — cursor locked")
 
         elif is_cursor_mode_gesture(fs):
             _reset_cursor_grace()
@@ -678,10 +723,7 @@ def handle_right_hand(right_lm, frame, now):
                 # for many consecutive frames — this is NORMAL, not a reason to
                 # drop the session.
                 #
-                # Extended flicker tolerance (12 frames at 960x540):
-                # Higher-resolution input means MediaPipe can be briefly
-                # uncertain on fast moves — trust the session more.
-                _brief_flicker = cursor_invalid_streak <= 12
+                _brief_flicker = cursor_invalid_streak <= 18
                 _moving = math.hypot(last_x - last_stable_x, last_y - last_stable_y) > DEAD_ZONE
 
                 # Additionally check if we have recent velocity (aggressive motion)
@@ -703,7 +745,7 @@ def handle_right_hand(right_lm, frame, now):
                     last_x, last_y    = last_stable_x, last_stable_y
                     schedule_smoothing_reset()
                     activation_start_time = None
-                    print("🔒 Cursor mode ended — gesture lost")
+                    _dbg("🔒 Cursor mode ended — gesture lost")
             else:
                 if cursor_invalid_streak >= CURSOR_DEBOUNCE_FRAMES:
                     if cursor_move_enabled:
@@ -711,7 +753,7 @@ def handle_right_hand(right_lm, frame, now):
                         mouse.position      = (last_stable_x, last_stable_y)
                         last_x, last_y      = last_stable_x, last_stable_y
                         schedule_smoothing_reset()
-                        print("🔒 Cursor locked at stable position")
+                        _dbg("🔒 Cursor locked at stable position")
 
             display_x, display_y = last_stable_x, last_stable_y
 
@@ -731,7 +773,7 @@ def handle_right_hand(right_lm, frame, now):
                 set_overlay(visible=True, phase=1, progress=progress)
             else:
                 interaction_state = STATE_CLICK_ARMED
-                print("🎯 Click armed — release to click, hold for drag")
+                _dbg("🎯 Click armed — release to click, hold for drag")
 
         else:
             hide_overlay()
@@ -744,7 +786,7 @@ def handle_right_hand(right_lm, frame, now):
             last_stable_y         = pinch_lock_y
             last_x, last_y        = pinch_lock_x, pinch_lock_y
             reset_smoothing()
-            print("❌ Pinch cancelled")
+            _dbg("❌ Pinch cancelled")
 
         draw_hud(frame, interaction_state, display_x, display_y,
                  SCREEN_W, SCREEN_H, activation_progress, drag_open_streak)
@@ -768,7 +810,7 @@ def handle_right_hand(right_lm, frame, now):
                 drag_open_streak  = 0
                 mouse.press(Button.left)
                 drag_is_active = True
-                print("🖱  Drag Active — mouseDown")
+                _dbg("🖱  Drag Active — mouseDown")
 
         else:
             mouse.press(Button.left)
@@ -783,7 +825,7 @@ def handle_right_hand(right_lm, frame, now):
             last_stable_y         = pinch_lock_y
             last_x, last_y        = pinch_lock_x, pinch_lock_y
             reset_smoothing()
-            print("🖱  LEFT CLICK")
+            _dbg("🖱  LEFT CLICK")
 
         if now < flash_end_time:
             set_overlay(visible=True, phase=1, progress=1.0, flash=True)
@@ -806,15 +848,17 @@ def handle_right_hand(right_lm, frame, now):
                 'y': (tip.y + thumb.y) * 0.5,
             })()
             raw_x, raw_y = tip_to_screen(mid_tip)
-            delta = np.hypot(raw_x - last_x, raw_y - last_y)
+            sx, sy = smooth_drag(raw_x, raw_y)
+
+            delta = np.hypot(sx - last_x, sy - last_y)
 
             if delta > DEAD_ZONE:
-                mouse.position = (raw_x, raw_y)
-                last_x, last_y = raw_x, raw_y
+                mouse.position = (sx, sy)
+                last_x, last_y = sx, sy
                 last_stable_x  = last_x
                 last_stable_y  = last_y
 
-            display_x, display_y = raw_x, raw_y
+            display_x, display_y = sx, sy
             set_overlay(visible=True, phase=2, progress=1.0)
 
         else:
@@ -837,7 +881,7 @@ def handle_right_hand(right_lm, frame, now):
                 last_stable_x         = last_x
                 last_stable_y         = last_y
                 reset_smoothing()
-                print("🖱  mouseUp — Drag ended")
+                _dbg("🖱  mouseUp — Drag ended")
 
         draw_hud(frame, interaction_state, display_x, display_y,
                  SCREEN_W, SCREEN_H, activation_progress, drag_open_streak)
@@ -864,7 +908,7 @@ def _handle_right_hand_absent(now):
         drag_open_streak  = 0
         interaction_state = STATE_CURSOR_MOVE
         hide_overlay()
-        print("🖱  mouseUp — Right hand lost during drag (grace expired)")
+        _dbg("🖱  mouseUp — Right hand lost during drag (grace expired)")
 
     if in_nav and cursor_session_owned:
         if prolonged:
@@ -881,6 +925,7 @@ def _handle_right_hand_absent(now):
                 delta = np.hypot(px - last_x, py - last_y)
                 if 0 < delta <= DEAD_ZONE * 2:
                     mouse.position = (px, py)
+                    last_x, last_y = px, py
     elif not in_nav and prolonged:
         if activation_start_time is not None:
             activation_start_time = None
@@ -969,12 +1014,13 @@ def cv2_loop():
 
         draw_pinch_overlay(frame)
 
-        draw_debug_hud(frame, {
-            "fps":         current_fps,
-            "state":       interaction_state,
-            "session":     cursor_session_owned,
-            "cursor_cont": cursor_move_enabled,
-        })
+        if DEBUG_MODE:
+            draw_debug_hud(frame, {
+                "fps":         current_fps,
+                "state":       interaction_state,
+                "session":     cursor_session_owned,
+                "cursor_cont": cursor_move_enabled,
+            })
 
         cv2.imshow("Gesture Control — Phase 6", frame)
 

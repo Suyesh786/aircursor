@@ -3,65 +3,55 @@
 # ══════════════════════════════════════════════════════════════
 
 # ── Debug ─────────────────────────────────────────────────────
-DEBUG_MODE = False   # True → detailed realtime logging; False → quiet loops
+DEBUG_MODE = False
 
 # ── Webcam ────────────────────────────────────────────────────
 CAM_INDEX        = 0
-CAM_WIDTH        = 960
-CAM_HEIGHT       = 540
+CAM_WIDTH        = 640
+CAM_HEIGHT       = 480
 
 # ── MediaPipe ─────────────────────────────────────────────────
 MP_MAX_HANDS               = 2
-MP_MODEL_COMPLEXITY        = 1
-MP_MIN_DETECTION_CONFIDENCE = 0.65
-MP_MIN_TRACKING_CONFIDENCE  = 0.55
+MP_MODEL_COMPLEXITY        = 0
+MP_MIN_DETECTION_CONFIDENCE = 0.55
+MP_MIN_TRACKING_CONFIDENCE  = 0.45
 
 # ── Frame skip ────────────────────────────────────────────────
-MEDIAPIPE_EVERY_N_FRAMES = 2
+MEDIAPIPE_EVERY_N_FRAMES = 1
 
-# ── Smoothing (EMA) ───────────────────────────────────────────
-EMA_ALPHA = 0.5
-DEAD_ZONE = 6
+# ── One-Euro Filter ───────────────────────────────────────────
+ONE_EURO_FREQ       = 30.0   # nominal camera frequency
+ONE_EURO_MINCUTOFF  = 1.0    # lower = smoother at slow movement
+ONE_EURO_BETA       = 0.007  # higher = more responsive during fast motion
+ONE_EURO_DCUTOFF    = 1.0    # derivative cutoff
+
+DEAD_ZONE = 5
 
 # ── Sensitivity / mapping ─────────────────────────────────────
 FRAME_MARGIN_X = 0.25
 FRAME_MARGIN_Y = 0.25
 
-# ── Hand validation — ACQUISITION (strict) ───────────────────
-HAND_MIN_SIZE         = 0.10
-HAND_MIN_SPREAD       = 0.025
-HAND_MAX_ASPECT_RATIO = 3.5
-HAND_MAX_PALM_SPAN    = 0.55
-HAND_MIN_PALM_SPAN    = 0.04
-HAND_MIN_CONFIDENCE   = 0.72
-HAND_EDGE_MARGIN      = 0.02
-FINGER_LEN_MIN_RATIO  = 0.25
-FINGER_LEN_MAX_RATIO  = 2.20
+# ── Hand validation — ACQUISITION (relaxed enough to be fast) ─
+HAND_MIN_SIZE         = 0.08
+HAND_MIN_SPREAD       = 0.018
+HAND_MAX_ASPECT_RATIO = 4.5
+HAND_MAX_PALM_SPAN    = 0.65
+HAND_MIN_PALM_SPAN    = 0.03
+HAND_MIN_CONFIDENCE   = 0.60
+HAND_EDGE_MARGIN      = 0.01
+FINGER_LEN_MIN_RATIO  = 0.15
+FINGER_LEN_MAX_RATIO  = 2.80
 
-# ── Hand validation — TRACKING (relaxed) ─────────────────────
-TRACKING_MIN_CONFIDENCE   = 0.45
-TRACKING_EDGE_MARGIN      = 0.005
-TRACKING_MAX_ASPECT_RATIO = 5.0
-TRACKING_MIN_PALM_SPAN    = 0.02
-TRACKING_MAX_PALM_SPAN    = 0.70
-TRACKING_FINGER_LEN_MIN   = 0.10
-TRACKING_FINGER_LEN_MAX   = 3.00
-TRACKING_MIN_SPREAD       = 0.010
-TRACKING_MIN_SIZE         = 0.06
-
-# ── Hand validation — MOTION-AWARE (ultra-relaxed during fast motion) ──────
-# Applied on top of TRACKING mode when motion speed is high.
-MOTION_SPEED_THRESHOLD        = 0.018   # centroid speed (normalized) to trigger motion mode
-MOTION_MIN_CONFIDENCE         = 0.30    # very permissive during fast motion
-MOTION_MAX_ASPECT_RATIO       = 7.0     # severe deformation tolerated
-MOTION_MIN_PALM_SPAN          = 0.012   # foreshortened/blurred palm OK
-MOTION_MAX_PALM_SPAN          = 0.85    # extended/blurred palm OK
-MOTION_FINGER_LEN_MIN         = 0.05    # heavily curled/blurred finger OK
-MOTION_FINGER_LEN_MAX         = 4.00    # stretched/blurred finger OK
-MOTION_MIN_SPREAD             = 0.006   # tight/blurred cluster OK
-MOTION_MIN_SIZE               = 0.04    # smaller apparent size OK
-MOTION_MAX_BAD_FINGERS        = 4       # all fingers may be distorted — still OK
-MOTION_EDGE_MARGIN            = 0.0     # only off-screen rejects
+# ── Hand validation — TRACKING (very relaxed, trust continuity) ─
+TRACKING_MIN_CONFIDENCE   = 0.30
+TRACKING_EDGE_MARGIN      = 0.0
+TRACKING_MAX_ASPECT_RATIO = 6.0
+TRACKING_MIN_PALM_SPAN    = 0.015
+TRACKING_MAX_PALM_SPAN    = 0.80
+TRACKING_FINGER_LEN_MIN   = 0.06
+TRACKING_FINGER_LEN_MAX   = 3.50
+TRACKING_MIN_SPREAD       = 0.006
+TRACKING_MIN_SIZE         = 0.04
 
 # MCP → TIP index pairs for each finger
 FINGER_MCP_TIP = [
@@ -72,24 +62,24 @@ FINGER_MCP_TIP = [
 ]
 
 # ── Temporal filtering ────────────────────────────────────────
-HAND_CONFIRM_FRAMES_NEEDED = 2
-HAND_LOSE_FRAMES_NEEDED    = 8
+HAND_CONFIRM_FRAMES_NEEDED = 1
+HAND_LOSE_FRAMES_NEEDED    = 14
 
 # ── Handedness stabilization ──────────────────────────────────
-ROLE_CONFIRM_FRAMES = 5
-ROLE_LOCK_FRAMES    = 10
+ROLE_CONFIRM_FRAMES = 4
+ROLE_LOCK_FRAMES    = 8
 
 # ── Physical hand tracker (centroid identity) ─────────────────
 TRACKER_MAX_INSTANCES       = 2
-TRACKER_MATCH_MAX_DIST      = 0.32
-TRACKER_REACQUIRE_MAX_DIST  = 0.50
-TRACKER_MEMORY_TIMEOUT_SEC  = 0.75
-TRACKER_CENTROID_JUMP_MAX   = 0.45
-TRACKER_VELOCITY_BLEND      = 0.55
+TRACKER_MATCH_MAX_DIST      = 0.30
+TRACKER_REACQUIRE_MAX_DIST  = 0.55
+TRACKER_MEMORY_TIMEOUT_SEC  = 1.0
+TRACKER_CENTROID_JUMP_MAX   = 0.50
+TRACKER_VELOCITY_BLEND      = 0.50
 TRACKER_ROLE_INIT_FRAMES    = 2
 
 # ── Activation ───────────────────────────────────────────────
-ACTIVATION_HOLD_SEC = 0.7
+ACTIVATION_HOLD_SEC = 0.5
 
 # ── Pinch timing ─────────────────────────────────────────────
 PINCH_PHASE1_SEC      = 0.40
@@ -101,16 +91,16 @@ PINCH_THRESHOLD_EXIT  = 0.085
 DRAG_RELEASE_FRAMES_NEEDED = 4
 
 # ── Cursor debounce ───────────────────────────────────────────
-CURSOR_DEBOUNCE_FRAMES = 2
+CURSOR_DEBOUNCE_FRAMES = 1
 
 # ── Cursor session persistence ────────────────────────────────
-CURSOR_TRACK_LOSS_TIMEOUT      = 1.2
-CURSOR_SESSION_GRACE_FRAMES    = 22
-RIGHT_HAND_ABSENT_GRACE_FRAMES = 25
-RIGHT_HAND_ABSENT_TIMEOUT_SEC  = 1.5
+CURSOR_TRACK_LOSS_TIMEOUT      = 1.5
+CURSOR_SESSION_GRACE_FRAMES    = 30
+RIGHT_HAND_ABSENT_GRACE_FRAMES = 30
+RIGHT_HAND_ABSENT_TIMEOUT_SEC  = 2.0
 SMOOTHING_RESET_DELAY_FRAMES   = 18
-CURSOR_PREDICT_MAX_FRAMES      = 12
-CURSOR_PREDICT_DECAY           = 0.90
+CURSOR_PREDICT_MAX_FRAMES      = 14
+CURSOR_PREDICT_DECAY           = 0.88
 
 # ── Left-hand system control ──────────────────────────────────
 MIDDLE_PINCH_THRESHOLD = 0.07
